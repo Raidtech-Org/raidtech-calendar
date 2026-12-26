@@ -172,9 +172,16 @@ button.icon { padding: 6px 10px; }
 .dot.movie { background: var(--movie); }
 
 .details {
-  margin-top: 20px; padding: 18px; background: var(--panel); border: 1px solid var(--line);
-  border-radius: var(--radius); min-height: 100px; scroll-margin: 16px;
+  position: fixed; inset: 0 0 0 auto; margin: 0; padding: 0;
+  width: min(440px, 100vw); height: 100%; max-width: none; max-height: none;
+  color: var(--text); background: var(--panel); border: 0; border-left: 1px solid var(--line-2);
+  overflow-y: auto; overscroll-behavior: contain;
 }
+.details::backdrop { background: rgba(8, 10, 14, .6); }
+html:has(.details[open]) { overflow: hidden; scrollbar-gutter: stable; }
+.details-panel { min-height: 100%; padding: 14px 18px 24px; }
+.details-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+#details-close { margin-left: auto; }
 .details h3 { margin: 0 0 10px; }
 .details p { color: var(--soft); margin: 4px 0; }
 .detail { display: flex; gap: 18px; align-items: flex-start; }
@@ -202,7 +209,10 @@ footer { font-size: 11px; margin-top: 20px; }
   .event-meta { display: none; }
   .weekdays { font-size: 10px; }
   .agenda-day { grid-template-columns: 1fr; gap: 8px; }
-  .detail { flex-direction: column; }
+  .details {
+    inset: auto 0 0; width: 100%; height: auto; max-height: 85%;
+    border-left: 0; border-top: 1px solid var(--line-2); border-radius: var(--radius) var(--radius) 0 0;
+  }
   .detail .poster { width: 90px; }
   .legend .updated { margin-left: 0; width: 100%; }
 }

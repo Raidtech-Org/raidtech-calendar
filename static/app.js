@@ -87,6 +87,26 @@ function chip(e, extraClass = "") {
     + `</button>`;
 }
 
+// Redrawing replaces the buttons: give the keyboard focus back to the same one.
+function redraw(container, html) {
+  const active = container.contains(document.activeElement) ? document.activeElement : null;
+  const key = active && focusKey(active);
+  container.innerHTML = html;
+  if (key) restoreFocus(key);
+}
+
+function focusKey(el) {
+  if (el.dataset.id) return { name: "id", value: el.dataset.id };
+  if (el.dataset.day) return { name: "day", value: el.dataset.day };
+  return null;
+}
+
+function restoreFocus({ name, value }) {
+  const view = $(state.view === "month" ? "days" : "agenda");
+  const el = view.querySelector(`[data-${name}="${CSS.escape(value)}"]`);
+  if (el) el.focus({ preventScroll: true });
+}
+
 // ---------------------------------------------------------------- views
 
 function renderMonth() {
@@ -113,7 +133,7 @@ function renderMonth() {
         : "")
       + `</div>`;
   }
-  $("days").innerHTML = html;
+  redraw($("days"), html);
 }
 
 function renderAgenda() {
@@ -143,9 +163,13 @@ function renderAgenda() {
         + `</button>`).join("")
       + `</div></div>`;
   }
-  $("agenda").innerHTML = html;
+  redraw($("agenda"), html);
   const btn = $("show-past");
-  if (btn) btn.onclick = () => { state.showPast = true; renderAgenda(); };
+  if (btn) btn.onclick = () => {
+    state.showPast = true;
+    renderAgenda();
+    $("agenda").querySelector(".agenda-item")?.focus({ preventScroll: true });
+  };
 }
 
 function render() {
@@ -153,12 +177,19 @@ function render() {
   $("calendar").hidden = !month;
   $("agenda").hidden = month;
   $("month-nav").classList.toggle("hidden", !month);
-  document.querySelectorAll(".view").forEach((b) => b.classList.toggle("active", b.dataset.view === state.view));
-  document.querySelectorAll(".filter").forEach((b) => b.classList.toggle("active", b.dataset.filter === state.filter));
+  document.querySelectorAll(".view").forEach((b) => setPressed(b, b.dataset.view === state.view));
+  document.querySelectorAll(".filter").forEach((b) => setPressed(b, b.dataset.filter === state.filter));
   if (month) renderMonth(); else renderAgenda();
 }
 
+function setPressed(button, pressed) {
+  button.classList.toggle("active", pressed);
+  button.setAttribute("aria-pressed", pressed);
+}
+
 // ---------------------------------------------------------------- details
+
+let openedFrom = null; // the button to focus again once the details are closed
 
 function links(e) {
   const out = [];
@@ -172,31 +203,35 @@ function links(e) {
   return `<div class="links">${out.join("")}</div>`;
 }
 
-function showEvent(id) {
+function showEvent(id, day = null) {
   const e = state.events.find((x) => x.id === id);
   if (!e) return;
-  $("details").innerHTML = `<div class="detail">`
+  openDetails(`<div class="detail">`
     + (e.poster ? `<img class="poster" src="${esc(e.poster)}" alt="">` : "")
-    + `<div><h3>${icon(e)} ${esc(e.title)}</h3>`
+    + `<div><h3 id="details-title">${icon(e)} ${esc(e.title)}</h3>`
     + `<p class="sub"><b>${esc(e.subtitle)}</b></p>`
     + `<p class="when">${esc(longDate(e.date))} · ${relativeLabel(e.date)}`
     + (e.available ? ` · <span class="badge">✓ Disponible dans Jellyfin</span>` : "")
     + (e.missing ? ` · <span class="badge bad">⚠ Sorti mais absent de Jellyfin</span>` : "") + `</p>`
     + `<p>${esc(e.overview || "Aucun synopsis disponible.")}</p>`
-    + links(e) + `</div></div>`;
-  focusDetails();
+    + links(e) + `</div></div>`, day);
 }
 
 function showDay(key) {
   const items = visible().filter((e) => e.date === key);
-  $("details").innerHTML = `<h3>${esc(longDate(key))}</h3><div class="day-list">${items.map((e) => chip(e)).join("")}</div>`;
-  focusDetails();
+  openDetails(`<h3 id="details-title">${esc(longDate(key))}</h3><div class="day-list" data-list="${key}">${items.map((e) => chip(e)).join("")}</div>`);
 }
 
-function focusDetails() {
-  if (window.matchMedia("(max-width: 700px)").matches || state.view === "agenda") {
-    $("details").scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }
+function openDetails(html, backTo = null) {
+  const dialog = $("details");
+  if (!dialog.open) openedFrom = focusKey(document.activeElement);
+  $("details-body").innerHTML = html;
+  $("details-back").hidden = !backTo;
+  $("details-back").dataset.back = backTo || "";
+  $("details-back").textContent = backTo ? `‹ ${longDate(backTo)}` : "";
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+  $("details-close").focus({ preventScroll: true });
 }
 
 // ---------------------------------------------------------------- data
@@ -273,11 +308,18 @@ document.addEventListener("click", (ev) => {
   const target = ev.target.closest("[data-id], .more");
   if (!target) return;
   if (target.dataset.day) showDay(target.dataset.day);
-  else showEvent(target.dataset.id);
+  else showEvent(target.dataset.id, target.closest("[data-list]")?.dataset.list);
 });
 
+$("details-close").onclick = () => $("details").close();
+$("details-back").onclick = () => showDay($("details-back").dataset.back);
+// The panel fills the dialog, so a click on the dialog itself is a click outside of it.
+$("details").onclick = (ev) => { if (ev.target === $("details")) $("details").close(); };
+$("details").onclose = () => { if (openedFrom) restoreFocus(openedFrom); };
+
 document.addEventListener("keydown", (ev) => {
-  if (state.view !== "month" || ev.target.closest("input, textarea")) return;
+  if (state.view !== "month" || $("details").open || ev.target.closest("input, textarea")) return;
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return; // e.g. Alt+Left: previous page
   if (ev.key === "ArrowLeft") shiftMonth(-1);
   if (ev.key === "ArrowRight") shiftMonth(1);
 });

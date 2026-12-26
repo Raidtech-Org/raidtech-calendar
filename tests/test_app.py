@@ -53,7 +53,10 @@ class FakeSeerr:
     def __call__(self, path, params=None):
         self.calls.append((path, (params or {}).get("language")))
         if path == "request":
-            return {"results": self.requests, "pageInfo": {"results": len(self.requests)}}
+            # Like the real thing, "approved" leaves out the completed requests.
+            found = [r for r in self.requests
+                     if (params or {}).get("filter") != "approved" or r.get("status", 2) == 2]
+            return {"results": found, "pageInfo": {"results": len(found)}}
         if path == "user":
             return {"results": self.users, "pageInfo": {"results": len(self.users)}}
         if path.startswith("user/") and path.endswith("/watchlist"):
@@ -321,7 +324,7 @@ def test_audience_and_announcements(monkeypatch, seerr):
 
 def test_requesters_are_merged_with_their_jellyfin_account(monkeypatch, seerr):
     setup_audience(monkeypatch, seerr)
-    audience = rc.compute_audience(["movie:30"], {"movie:30": {1: "aaaa1111"}}, {"tv:20": "jf-series"})
+    audience = rc.compute_audience(["movie:30"], {"movie:30": {1: "aaaa1111"}}, {"tv:20": ["jf-series"]})
     assert list(audience["movie:30"].values()) == [{
         "jellyfin_user_id": "aaaa1111", "seerr_user_id": 1, "name": "Alice", "reasons": ["requested"]}]
 
@@ -405,6 +408,155 @@ def test_digest_payload_and_window(monkeypatch):
     assert rc.maybe_send_digest() is True
     assert "**Show** — S01E01 · Pilot ✅" in sent[0]["embeds"][0]["description"]
     assert rc.maybe_send_digest() is False  # once a day
+
+
+# ------------------------------------------------------------------ regressions
+
+class Posts:
+    """Discord webhook double."""
+
+    def __init__(self, monkeypatch):
+        self.sent, self.down = [], False
+        monkeypatch.setattr(rc, "DISCORD_WEBHOOK_URL", "https://discord.test/hook")
+        monkeypatch.setattr(rc.requests, "post", self)
+
+    def __call__(self, url, json, timeout):
+        if self.down:
+            raise requests.ConnectionError("down")
+        self.sent.append(json)
+        response = requests.Response()
+        response.status_code = 204
+        return response
+
+
+def expire_caches():
+    with rc.db_connect() as db:
+        db.execute("UPDATE media_sync SET next_check='2000-01-01T00:00:00+00:00'")
+        db.execute("DELETE FROM season_cache")
+
+
+def test_only_approved_and_completed_requests_are_followed(seerr):
+    def req(tmdb_id, status, media_status=3, **extra):
+        return {"type": "movie", "status": status, **extra,
+                "media": {"mediaType": "movie", "tmdbId": tmdb_id, "status": media_status}}
+
+    seerr.requests = [req(1, 1), req(2, 2), req(3, 3), req(4, 4), req(5, 5, 5),
+                      req(6, 5, 7),  # deleted since: must not come back as missing
+                      {**req(7, 5, 7, is4k=True), "media": {
+                          "mediaType": "movie", "tmdbId": 7, "status": 7, "status4k": 5}}]
+    candidates, *_ = rc.collect_candidates()
+    assert set(candidates) == {("movie", "2"), ("movie", "5"), ("movie", "7")}
+
+
+def test_requester_is_kept_once_the_request_is_completed(monkeypatch, seerr):
+    setup_audience(monkeypatch, seerr)
+    seerr.requests = [{"type": "tv", "status": 5, "requestedBy": {"id": 1, "jellyfinUserId": "aaaa1111"},
+                       "seasons": [{"seasonNumber": 1}],
+                       "media": {"mediaType": "tv", "tmdbId": 20, "status": 5}}]
+    rc.perform_sync()
+    reasons = {p["name"]: p["reasons"] for p in rc.load_audience()["tv:20"]}
+    assert reasons["Alice"] == ["requested"]
+
+
+def test_completed_request_for_an_old_library_movie_is_not_looked_up(monkeypatch, seerr):
+    setup_library(monkeypatch, seerr)
+    seerr.requests = [{"type": "movie", "status": 5, "media": {"mediaType": "movie", "tmdbId": 99, "status": 5}}]
+    candidates, *_ = rc.collect_candidates()
+    assert ("movie", "99") not in candidates
+
+
+def test_season_that_just_ended_is_kept_when_the_next_one_is_dated():
+    def seasons(last_air):
+        details = rc.normalize_details("tv", {"name": "S", "status": "Returning Series", "lastAirDate": last_air,
+                                              "seasons": [{"seasonNumber": 1, "airDate": d(-400)},
+                                                          {"seasonNumber": 2, "airDate": d(-70)},
+                                                          {"seasonNumber": 3, "airDate": d(90)}]})
+        return rc.relevant_seasons(details, {"all_seasons": True, "seasons": set()}, rc.window_start())
+
+    assert seasons(d(-5)) == [2, 3]
+    assert seasons(d(-60)) == [3]  # over before the window: no useless request
+
+
+def test_first_missing_release_is_announced_when_there_was_no_backlog(monkeypatch, seerr):
+    setup_library(monkeypatch, seerr)
+    posts = Posts(monkeypatch)
+    seerr.seasons[("20", 1, "fr-FR")] = [episode(1, 1, d(-10)), episode(1, 3, d(4))]
+    rc.perform_sync()
+    assert posts.sent == []
+    seerr.seasons[("20", 1, "fr-FR")].append(episode(1, 4, d(-5)))
+    expire_caches()
+    rc.perform_sync()
+    assert len(posts.sent) == 1
+
+
+def test_backlog_is_not_announced_when_jellyfin_is_added_later(monkeypatch, seerr):
+    posts = Posts(monkeypatch)
+    rc.perform_sync()  # no Jellyfin yet: nothing can be missing
+    setup_library(monkeypatch, seerr)
+    rc.perform_sync()
+    assert any(e["missing"] for e in rc.CACHE["events"])
+    assert posts.sent == []
+
+
+def test_digest_is_retried_after_a_failure(monkeypatch):
+    posts = Posts(monkeypatch)
+    rc.CACHE["events"] = [{"date": rc.local_now().date().isoformat(), "kind": "tv", "title": "Show",
+                           "short": "S01E01", "subtitle": "S01E01 · Pilot", "available": True}]
+    monkeypatch.setattr(rc, "DIGEST_HOUR", rc.local_now().hour)
+    posts.down = True
+    assert rc.maybe_send_digest() is False
+    posts.down = False
+    assert rc.maybe_send_digest() is False  # not every minute
+    with rc.db_connect() as db:
+        rc.set_state(db, "digest_failed_at", "2000-01-01T00:00:00+00:00")
+    assert rc.maybe_send_digest() is True
+    assert rc.maybe_send_digest() is False
+    assert len(posts.sent) == 1
+
+
+@pytest.mark.parametrize("ids", [("jf-series", "jf-4k"), ("jf-4k", "jf-series")])
+def test_every_jellyfin_copy_of_a_series_is_checked(monkeypatch, seerr, ids):
+    setup_library(monkeypatch, seerr)
+    original = rc.jellyfin_get
+
+    def jellyfin(path, params=None):
+        if path == "Items":
+            return {"TotalRecordCount": 2, "Items": [
+                {"Type": "Series", "Id": item_id, "ProviderIds": {"Tmdb": "20"}} for item_id in ids]}
+        if path == "Shows/jf-4k/Episodes":
+            return {"Items": []}
+        return original(path, params)
+
+    monkeypatch.setattr(rc, "jellyfin_get", jellyfin)
+    rc.perform_sync()
+    events = {e["id"]: e for e in rc.CACHE["events"]}
+    assert events["tv-20-s1-e1"]["jellyfin_id"] == "ep1"
+
+
+def test_seerr_outage_still_refreshes_jellyfin_availability(monkeypatch, seerr):
+    setup_library(monkeypatch, seerr)
+    rc.perform_sync()
+    before = {e["id"]: e for e in rc.CACHE["events"]}
+    last_sync = rc.CACHE["last_sync"]
+    assert before["tv-20-s1-e2"]["missing"] is True
+    original = rc.jellyfin_get
+
+    def jellyfin(path, params=None):
+        if path == "Shows/jf-series/Episodes":
+            return {"Items": [{"Id": f"ep{n}", "ParentIndexNumber": 1, "IndexNumber": n} for n in (1, 2)]}
+        return original(path, params)
+
+    def seerr_down(path, params=None):
+        raise requests.ConnectionError("down")
+
+    monkeypatch.setattr(rc, "jellyfin_get", jellyfin)
+    monkeypatch.setattr(rc, "api_get", seerr_down)
+    rc.sync_once()
+    events = {e["id"]: e for e in rc.CACHE["events"]}
+    assert set(events) == set(before)
+    assert events["tv-20-s1-e2"]["available"] is True
+    assert rc.CACHE["error"] == rc.SYNC_ERROR
+    assert rc.CACHE["last_sync"] == last_sync  # /health must still notice the outage
 
 
 # ------------------------------------------------------------------ security

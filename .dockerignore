@@ -1,0 +1,8 @@
+# Only what the Dockerfile copies: secrets and databases never enter the build context.
+*
+!requirements.txt
+!constraints.txt
+!app.py
+!entrypoint.sh
+!templates
+!static

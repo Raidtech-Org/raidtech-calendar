@@ -23,7 +23,7 @@ The interface is in French. The titles and posters above are made up.
 - **Feed for the [Raidtech Discord bot](https://github.com/raidoudou/raidtech-discord-bot)**, which announces releases in a channel and pings the people who follow them (see [Discord integration](#discord-integration)).
 - French metadata, with the English episode title used when TMDB only has a generic French one ("Épisode 12").
 - Efficient sync: only the current and recent seasons are fetched, ended series and old library movies are skipped, and media with nothing upcoming are re-checked less often.
-- Survives upstream outages: cached metadata is reused, and a Jellyfin outage never wipes library series from the calendar.
+- Survives upstream outages: cached metadata is reused, a Jellyfin outage never wipes library series from the calendar, and availability keeps being updated while Seerr is down.
 - `/health` returns HTTP 503 when sync is stale, so it can be monitored (e.g. Uptime Kuma).
 
 ## Requirements
@@ -77,7 +77,8 @@ Your `.env` file and the `data/` directory are local and must not be committed.
 | `TZ` | No | `Europe/Paris` | Time zone used to decide what "today" is |
 | `PAST_DAYS` | No | `45` | How many past days stay visible |
 | `RELEASE_REGION` | No | `FR` | Country used for movie release dates |
-| `LANGUAGE` | No | `fr-FR` | Metadata language |
+| `LANGUAGE` | No | `fr-FR` | Metadata language. With the provided `compose.yaml`, set `METADATA_LANGUAGE` in `.env` instead, because many Linux shells already define `LANGUAGE` |
+| `PUID` / `PGID` | No | `1000` | User and group the container runs as, and owner of `data/` |
 | `PORT` | No | `30050` | Host port exposed by Docker |
 | `SYNC_SECONDS` | No | `3600` | Delay between sync cycles, minimum 300 |
 | `MEDIA_CACHE_HOURS` | No | `6` | Refresh interval for media with upcoming events |
@@ -116,11 +117,13 @@ Two independent features:
 Setup: generate a random token (e.g. `openssl rand -base64 32`), set it as `BOT_API_TOKEN` here and as `CALENDAR_API_TOKEN` in the bot. `/api/announcements` answers 404 while no token is set and 401 for a wrong token.
 
 > [!NOTE]
-> The provided `compose.yaml` lists every variable under `environment:`. If you write your own compose file (e.g. in Dockge) without `env_file`, a variable that is only in `.env` never reaches the container: add it under `environment:` too, e.g. `BOT_API_TOKEN: ${BOT_API_TOKEN:-}`.
+> The provided `compose.yaml` lists every variable except `DB_PATH` under `environment:`. If you write your own compose file (e.g. in Dockge) without `env_file`, a variable that is only in `.env` never reaches the container: add it under `environment:` too, e.g. `BOT_API_TOKEN: ${BOT_API_TOKEN:-}`.
 
 ## Persistent data and backups
 
 Docker Compose mounts `./data` to `/app/data`. The SQLite database lives there. It only holds caches: deleting it is safe, the next sync rebuilds it. When the schema changes, the app rebuilds it automatically.
+
+The container starts as root only to give `/app/data` to `PUID:PGID`, then runs as that user. If the volume refuses the change of owner and that user cannot write to it, the container logs a warning and keeps running as root.
 
 ## Reverse proxy and Jellyfin
 

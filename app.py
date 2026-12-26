@@ -55,6 +55,11 @@ CALENDAR_PUBLIC_URL = os.environ.get("CALENDAR_PUBLIC_URL", "").rstrip("/")
 WATCHING_DAYS = env_int("WATCHING_DAYS", 60, 1)
 ANNOUNCE_PAST_DAYS = 7
 MIN_TOKEN_LENGTH = 32
+DIGEST_RETRY_MINUTES = 10
+
+# Seerr's MediaRequestStatus and MediaStatus values used below.
+REQUEST_APPROVED, REQUEST_COMPLETED = 2, 5
+MEDIA_DELETED = 7
 
 SYNC_SECONDS = env_int("SYNC_SECONDS", 3600, 300)
 MEDIA_CACHE_HOURS = env_int("MEDIA_CACHE_HOURS", 6, 1)
@@ -466,13 +471,25 @@ def get_season_episodes(tmdb_id, season_number):
 # Sources: Seerr requests + Jellyfin library
 # --------------------------------------------------------------------------- #
 
+def is_active_request(req):
+    """Approved requests, and the completed ones whose media was not deleted since.
+
+    Seerr completes a request as soon as its media is available: its requester still has to be told.
+    """
+    status = req.get("status", REQUEST_APPROVED)
+    if status == REQUEST_COMPLETED:
+        media = req.get("media") or {}
+        return media.get("status4k" if req.get("is4k") else "status") != MEDIA_DELETED
+    return status == REQUEST_APPROVED
+
+
 def get_requests():
     if not SEERR_API_KEY:
         raise RuntimeError("SEERR_API_KEY manquante")
     items, skip, take = [], 0, 100
     while True:
         payload = api_get("request", {
-            "take": take, "skip": skip, "filter": "approved",
+            "take": take, "skip": skip, "filter": "all",
             "sort": "added", "sortDirection": "desc",
         })
         batch = payload.get("results", []) if isinstance(payload, dict) else []
@@ -481,7 +498,7 @@ def get_requests():
         skip += len(batch)
         if not batch or len(batch) < take or (total and skip >= total):
             break
-    return items
+    return [req for req in items if is_active_request(req)]
 
 
 def get_jellyfin_media():
@@ -518,12 +535,22 @@ def get_jellyfin_media():
     return media, True
 
 
+def library_index(jellyfin_items):
+    """media_key -> Jellyfin ids. A media can have several copies (e.g. HD and 4K libraries)."""
+    library = {}
+    for item in jellyfin_items:
+        if item["jellyfinId"]:
+            library.setdefault(f"{item['mediaType']}:{item['tmdbId']}", []).append(item["jellyfinId"])
+    return library
+
+
 def collect_candidates():
     """Returns (candidates, library, jellyfin_ok, requesters).
 
+    library maps media_key -> [Jellyfin ids].
     requesters maps media_key -> {Seerr user id: Jellyfin user id or None}.
     """
-    candidates, requesters = {}, {}
+    candidates, requesters, pending = {}, {}, set()
     for req in get_requests():
         media = req.get("media") or {}
         kind = media.get("mediaType") or req.get("mediaType") or req.get("type")
@@ -535,6 +562,8 @@ def collect_candidates():
             requesters.setdefault(f"{kind}:{tmdb_id}", {})[int(requested_by["id"])] = (
                 norm_guid(requested_by.get("jellyfinUserId")) or None)
         selection = candidates.setdefault((kind, str(tmdb_id)), {"seasons": set(), "all_seasons": False})
+        if req.get("status", REQUEST_APPROVED) != REQUEST_COMPLETED:
+            pending.add((kind, str(tmdb_id)))
         seasons = req.get("seasons")
         if isinstance(seasons, list) and seasons:
             for season in seasons:
@@ -545,16 +574,15 @@ def collect_candidates():
             selection["all_seasons"] = True
 
     jellyfin_items, jellyfin_ok = get_jellyfin_media()
-    library = {}
+    library = library_index(jellyfin_items)
     oldest_movie = local_today() - timedelta(days=LIBRARY_MOVIE_MAX_AGE_DAYS)
     for item in jellyfin_items:
         key = (item["mediaType"], item["tmdbId"])
-        if item["jellyfinId"]:
-            library[f"{key[0]}:{key[1]}"] = item["jellyfinId"]
         if item["mediaType"] == "movie":
             premiere = as_date(item["premiere"])
             # Old movies already in the library can't have an upcoming release.
-            if key not in candidates and premiere and premiere < oldest_movie:
+            if key not in pending and premiere and premiere < oldest_movie:
+                candidates.pop(key, None)
                 continue
         selection = candidates.setdefault(key, {"seasons": set(), "all_seasons": False})
         if item["mediaType"] == "tv":
@@ -602,6 +630,10 @@ def relevant_seasons(details, selection, start):
         air = as_date(season["air_date"])
         if air is None or air >= start:
             chosen.add(season["season_number"])
+    # A season that started before the window can still have episodes in it, even when the next one is dated.
+    started = [s for s in dated if as_date(s["air_date"]) < start]
+    if started and last_air and last_air >= start:
+        chosen.add(max(started, key=lambda s: (s["air_date"], s["season_number"]))["season_number"])
     if next_episode and next_episode["season_number"] > 0:
         chosen.add(next_episode["season_number"])
     if not selection["all_seasons"]:
@@ -729,21 +761,22 @@ def compute_availability(library):
         ).fetchall()
     available, series_rows = {}, {}
     for row in rows:
-        jellyfin_id = library.get(row["media_key"])
-        if not jellyfin_id:
+        copies = library.get(row["media_key"])
+        if not copies:
             continue
         if row["media_type"] == "movie":
-            available[row["id"]] = jellyfin_id
+            available[row["id"]] = copies[0]
         elif row["date"] <= horizon:
             series_rows.setdefault(row["media_key"], []).append(row)
     failed = set()
     for media_key, episodes in series_rows.items():
-        try:
-            present = jellyfin_episode_ids(library[media_key])
-        except (requests.RequestException, ValueError) as exc:
-            log.warning("Épisodes Jellyfin indisponibles pour %s : %s", media_key, exc)
-            failed.add(media_key)
-            continue
+        present = {}
+        for series_id in library[media_key]:
+            try:
+                present = {**jellyfin_episode_ids(series_id), **present}
+            except (requests.RequestException, ValueError) as exc:
+                log.warning("Épisodes Jellyfin indisponibles pour %s : %s", media_key, exc)
+                failed.add(media_key)
         for row in episodes:
             item_id = present.get((row["season"], row["episode"]))
             if item_id:
@@ -839,7 +872,7 @@ def compute_audience(media_keys, requesters, library):
             add(media_key, key, "requested")
 
     if jellyfin_enabled():
-        by_item = {norm_guid(item_id): media_key for media_key, item_id in library.items()}
+        by_item = {norm_guid(item_id): media_key for media_key, copies in library.items() for item_id in copies}
         since = (datetime.now(timezone.utc) - timedelta(days=WATCHING_DAYS)).isoformat()
         users = jellyfin_get("Users", {})
         for user in users if isinstance(users, list) else []:
@@ -914,6 +947,10 @@ def notify_missing(events):
             "SELECT 1 FROM sync_state WHERE key='missing_initialized'").fetchone() is not None
     fresh = [e for e in missing if e["id"] not in already]
     if not fresh:
+        # An empty backlog counts as recorded, otherwise the first real alert would be taken for it.
+        if not initialized and jellyfin_enabled():
+            with db_connect() as db:
+                set_state(db, "missing_initialized", "1")
         return []
     sent = False
     if initialized and DISCORD_WEBHOOK_URL:
@@ -943,12 +980,47 @@ def refresh_cache(error=None, warnings=None):
         CACHE.update(events=events, last_sync=last_sync, error=error, warnings=warnings or [])
 
 
+def save_library(db, library):
+    db.execute("DELETE FROM library")
+    db.executemany("INSERT INTO library VALUES (?, ?)",
+                   [(media_key, copies[0]) for media_key, copies in library.items()])
+
+
+def alert_missing():
+    try:
+        notify_missing(CACHE["events"])
+    except Exception:
+        log.exception("Erreur lors de l'alerte des sorties manquantes")
+
+
+def refresh_availability_only():
+    """Seerr is down: keep the known events and only update what Jellyfin has.
+
+    last_sync is left alone, so /health still ends up reporting the outage.
+    """
+    items, jellyfin_ok = get_jellyfin_media()
+    updated = jellyfin_ok and jellyfin_enabled()
+    if updated:
+        library = library_index(items)
+        with db_connect() as db:
+            save_library(db, library)
+        save_availability(*compute_availability(library))
+    refresh_cache(error=SYNC_ERROR, warnings=[] if jellyfin_ok else ["jellyfin"])
+    if updated:
+        alert_missing()
+
+
 def perform_sync():
     if not SYNC_LOCK.acquire(blocking=False):
         log.info("Synchronisation déjà en cours")
         return
     try:
-        candidates, library, jellyfin_ok, requesters = collect_candidates()
+        try:
+            candidates, library, jellyfin_ok, requesters = collect_candidates()
+        except (requests.RequestException, ValueError):  # Jellyfin errors are handled in there: this is Seerr
+            log.exception("Seerr injoignable, seule la disponibilité Jellyfin est actualisée")
+            refresh_availability_only()
+            return
         log.info("%s médias uniques détectés", len(candidates))
         now = datetime.now(timezone.utc)
         updated, failed, skipped = {}, [], 0
@@ -998,8 +1070,7 @@ def perform_sync():
                     for row in db.execute(f"SELECT DISTINCT media_key FROM {table}").fetchall():
                         if row["media_key"] not in active:
                             db.execute(f"DELETE FROM {table} WHERE media_key=?", (row["media_key"],))
-                db.execute("DELETE FROM library")
-                db.executemany("INSERT INTO library VALUES (?, ?)", library.items())
+                save_library(db, library)
             db.execute("DELETE FROM events WHERE date < ?", (window_start().isoformat(),))
             set_state(db, "last_sync", now.isoformat())
 
@@ -1013,10 +1084,7 @@ def perform_sync():
             refresh_audience(requesters, library)
         refresh_cache(warnings=warnings)
         if jellyfin_ok:
-            try:
-                notify_missing(CACHE["events"])
-            except Exception:
-                log.exception("Erreur lors de l'alerte des sorties manquantes")
+            alert_missing()
         log.info("Synchronisation terminée : %s événements, %s actualisés, %s ignorés, %s erreurs",
                  len(CACHE["events"]), len(updated), skipped, len(failed))
     finally:
@@ -1069,19 +1137,28 @@ def maybe_send_digest():
     today = now.date().isoformat()
     if get_state("last_digest") == today:
         return False
-    with db_connect() as db:
-        set_state(db, "last_digest", today)
+    if cache_is_fresh(get_state("digest_failed_at"), DIGEST_RETRY_MINUTES / 60):
+        return False
     with LOCK:
         todays = [e for e in CACHE["events"] if e["date"] == today]
+        synced = CACHE["last_sync"] is not None
     if not todays:
+        if synced:  # before the first sync, an empty day only means "not known yet"
+            with db_connect() as db:
+                set_state(db, "last_digest", today)
         return False
     try:
         requests.post(DISCORD_WEBHOOK_URL, json=digest_payload(todays), timeout=15).raise_for_status()
-        log.info("Récap Discord envoyé (%s événements)", len(todays))
-        return True
     except requests.RequestException as exc:
-        log.warning("Envoi du récap Discord impossible : %s", type(exc).__name__)
+        log.warning("Envoi du récap Discord impossible, nouvel essai dans %s min : %s",
+                    DIGEST_RETRY_MINUTES, type(exc).__name__)
+        with db_connect() as db:
+            set_state(db, "digest_failed_at", iso_now())
         return False
+    with db_connect() as db:
+        set_state(db, "last_digest", today)
+    log.info("Récap Discord envoyé (%s événements)", len(todays))
+    return True
 
 
 def digest_loop():
