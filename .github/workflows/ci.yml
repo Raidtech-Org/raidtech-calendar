@@ -21,8 +21,23 @@ jobs:
       - run: pip install -r requirements-dev.txt -c constraints.txt
       - run: pytest -q
 
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t calendar .
+      - name: Starts without root on a data directory owned by root
+        run: |
+          sudo install -d -o root -g root -m 755 data
+          docker run -d --name calendar -p 30050:30050 -v "$PWD/data:/app/data" \
+            -e SEERR_URL=http://127.0.0.1:9 -e SEERR_API_KEY=test calendar
+          curl --silent --show-error --fail --retry 15 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:30050/health || { docker logs calendar; exit 1; }
+          test "$(docker exec calendar stat -c %u /proc/1)" = 1000
+          test "$(stat -c %u data/raidtech-calendar.sqlite3)" = 1000
+
   image:
-    needs: test
+    needs: [test, container]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:

@@ -79,13 +79,18 @@
     <span id="updated" class="updated"></span>
   </section>
 
-  <section id="details" class="details" aria-live="polite">
-    <h3>À venir</h3>
-    <p>Sélectionne un événement dans le calendrier pour voir ses détails.</p>
-  </section>
-
   <footer>Les dates proviennent des métadonnées TMDB et peuvent évoluer.</footer>
 </main>
+
+<dialog id="details" class="details" aria-labelledby="details-title">
+  <div class="details-panel">
+    <div class="details-bar">
+      <button type="button" id="details-back" class="ghost" hidden></button>
+      <button type="button" id="details-close" class="ghost icon" aria-label="Fermer">✕</button>
+    </div>
+    <div id="details-body"></div>
+  </div>
+</dialog>
 <script src="/static/app.js?v={{ v }}"></script>
 </body>
 </html>

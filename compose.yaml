@@ -6,6 +6,8 @@ services:
     restart: unless-stopped
     environment:
       TZ: ${TZ:-Europe/Paris}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
       SEERR_URL: ${SEERR_URL:?Set SEERR_URL in .env}
       SEERR_API_KEY: ${SEERR_API_KEY:?Set SEERR_API_KEY in .env}
       SEERR_PUBLIC_URL: ${SEERR_PUBLIC_URL:-}
@@ -20,11 +22,16 @@ services:
       DISCORD_LINK_URL: ${DISCORD_LINK_URL:-}
       BOT_API_TOKEN: ${BOT_API_TOKEN:-}
       CALENDAR_PUBLIC_URL: ${CALENDAR_PUBLIC_URL:-}
+      WATCHING_DAYS: ${WATCHING_DAYS:-60}
       SYNC_SECONDS: ${SYNC_SECONDS:-3600}
       MEDIA_CACHE_HOURS: ${MEDIA_CACHE_HOURS:-6}
+      IDLE_RECHECK_HOURS: ${IDLE_RECHECK_HOURS:-72}
       SEASON_CACHE_HOURS: ${SEASON_CACHE_HOURS:-24}
+      LIBRARY_MOVIE_MAX_AGE_DAYS: ${LIBRARY_MOVIE_MAX_AGE_DAYS:-400}
       PAST_DAYS: ${PAST_DAYS:-45}
       RELEASE_REGION: ${RELEASE_REGION:-FR}
+      # Not ${LANGUAGE}: Linux shells often set it ("en_US:en"), and the shell wins over .env.
+      LANGUAGE: ${METADATA_LANGUAGE:-fr-FR}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
       - "${PORT:-30050}:30050"
