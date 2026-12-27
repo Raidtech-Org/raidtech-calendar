@@ -607,3 +607,87 @@ def test_short_bot_token_logs_a_warning(monkeypatch, caplog, token, warned):
     rc.warn_weak_token()
     assert ("BOT_API_TOKEN" in caplog.text) is warned
     assert "short" not in caplog.text
+
+
+# ------------------------------------------------------------------ air times
+
+def tv_airing(seerr, air):
+    seerr.requests = [{"status": 2, "media": {"mediaType": "tv", "tmdbId": 20}, "seasons": [{"seasonNumber": 1}]}]
+    seerr.media[("tv", "20")] = {
+        "name": "Show", "status": "Returning Series", "externalIds": {"tvdbId": 99, "imdbId": "tt9"},
+        "seasons": [{"seasonNumber": 1, "airDate": air}]}
+    seerr.seasons[("20", 1, "fr-FR")] = [episode(1, 1, air)]
+
+
+def tvmaze(episodes, known=("thetvdb",)):
+    def get(path, params=None):
+        if path == "lookup/shows":
+            if next(iter(params)) not in known:
+                raise http_error(404)
+            return {"id": 7}
+        assert path == "shows/7/episodes"
+        return episodes
+    return get
+
+
+def aired(season, number, day, airtime="21:00", stamp=None):
+    return {"season": season, "number": number, "airdate": day, "airtime": airtime,
+            "airstamp": stamp or f"{day}T21:00:00-05:00"}
+
+
+def synced_airtime():
+    rc.perform_sync()
+    return {e["id"]: e["airs_at"] for e in rc.CACHE["events"]}["tv-20-s1-e1"]
+
+
+@pytest.mark.parametrize("known", ["thetvdb", "imdb"])
+def test_air_time_comes_from_tvmaze(monkeypatch, seerr, known):
+    tv_airing(seerr, d(0))
+    monkeypatch.setattr(rc, "tvmaze_get", tvmaze([aired(1, 1, d(0))], known=(known,)))
+    assert synced_airtime() == f"{d(1)}T02:00:00+00:00"
+
+
+@pytest.mark.parametrize("episodes, expected", [
+    ([aired(1, 1, d(0), airtime="", stamp=f"{d(0)}T12:00:00+00:00")], None),  # placeholder time
+    ([aired(1, 1, d(20))], None),  # other numbering: not the same episode
+    ([aired(2026, 40, d(0))], f"{d(1)}T02:00:00+00:00"),  # seasons numbered by year
+    ([aired(2026, 40, d(0)), aired(2026, 41, d(0))], None),  # ambiguous
+])
+def test_air_time_is_only_used_when_reliable(monkeypatch, seerr, episodes, expected):
+    tv_airing(seerr, d(0))
+    monkeypatch.setattr(rc, "tvmaze_get", tvmaze(episodes))
+    assert synced_airtime() == expected
+
+
+def test_tvmaze_outage_keeps_events_and_known_times(monkeypatch, seerr):
+    tv_airing(seerr, d(0))
+
+    def down(path, params=None):
+        raise requests.ConnectionError("down")
+
+    monkeypatch.setattr(rc, "tvmaze_get", down)
+    assert synced_airtime() is None
+
+    def resync():
+        with rc.db_connect() as db:
+            db.execute("DELETE FROM media_sync")
+            db.execute("UPDATE airtime_cache SET fetched_at='2020-01-01T00:00:00+00:00'")
+        return synced_airtime()
+
+    monkeypatch.setattr(rc, "tvmaze_get", tvmaze([aired(1, 1, d(0))]))
+    known = resync()
+    assert known
+    monkeypatch.setattr(rc, "tvmaze_get", down)
+    assert resync() == known
+
+
+def test_existing_database_gets_air_times_without_repeating_alerts():
+    with rc.db_connect() as db:
+        db.execute("ALTER TABLE events DROP COLUMN airs_at")
+        db.execute("INSERT INTO notified_missing VALUES ('tv-20-s1-e1', 'x')")
+        db.execute("INSERT INTO media_sync VALUES ('tv:20', '{}', 'x', 'x')")
+    rc.init_db()
+    with rc.db_connect() as db:
+        assert "airs_at" in {c["name"] for c in db.execute("PRAGMA table_info(events)")}
+        assert db.execute("SELECT COUNT(*) FROM notified_missing").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM media_sync").fetchone()[0] == 0

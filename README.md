@@ -21,6 +21,7 @@ The interface is in French. The titles and posters above are made up.
 - **Optional daily Discord digest** of today's releases.
 - **Discord banner** on the page, with a button to link a Discord account and another to join the server.
 - **Feed for the [Raidtech Discord bot](https://github.com/raidoudou/raidtech-discord-bot)**, which announces releases in a channel and pings the people who follow them (see [Discord integration](#discord-integration)).
+- **Air times** of TV episodes from [TVmaze](https://www.tvmaze.com) (CC BY-SA, no key needed), so the bot announces an episode when it airs. TVmaze has no time for many streaming services: those episodes, and movies, only have a day.
 - French metadata, with the English episode title used when TMDB only has a generic French one ("Épisode 12").
 - Efficient sync: only the current and recent seasons are fetched, ended series and old library movies are skipped, and media with nothing upcoming are re-checked less often.
 - Survives upstream outages: cached metadata is reused, a Jellyfin outage never wipes library series from the calendar, and availability keeps being updated while Seerr is down.
@@ -96,7 +97,7 @@ Your `.env` file and the `data/` directory are local and must not be committed.
 | `/api/events` | Events, last sync time, sync errors and public links (JSON) |
 | `/calendar.ics` | iCalendar feed (`?type=movie` or `?type=tv` to filter) |
 | `/health` | Status JSON. HTTP 503 when not configured or when the last sync is too old |
-| `/api/announcements` | Private (bearer token). Releases of the last 7 days and tomorrow, with links and the people concerned: Seerr requesters and watchlists, Jellyfin favorites and recent viewers |
+| `/api/announcements` | Private (bearer token). Releases of the last 7 days and tomorrow, with links, the air time when known (`airs_at`, UTC) and the people concerned: Seerr requesters and watchlists, Jellyfin favorites and recent viewers |
 
 ## Discord integration
 

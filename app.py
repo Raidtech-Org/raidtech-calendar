@@ -40,6 +40,8 @@ SEERR_API_KEY = os.environ.get("SEERR_API_KEY", "")
 SEERR_PUBLIC_URL = (os.environ.get("SEERR_PUBLIC_URL") or SEERR_URL).rstrip("/")
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 TMDB_BASE_URL = "https://api.themoviedb.org/3"
+TVMAZE_BASE_URL = "https://api.tvmaze.com"
+TVMAZE_PAUSE = 0.6  # seconds before each call: TVmaze allows 20 calls per 10 seconds
 JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
 JELLYFIN_API_KEY = os.environ.get("JELLYFIN_API_KEY", "")
 JELLYFIN_PUBLIC_URL = (os.environ.get("JELLYFIN_PUBLIC_URL") or JELLYFIN_URL).rstrip("/")
@@ -186,13 +188,16 @@ SCHEMA = """
         episodes_json TEXT NOT NULL, fetched_at TEXT NOT NULL,
         PRIMARY KEY (tmdb_id, season_number)
     );
+    CREATE TABLE IF NOT EXISTS airtime_cache (
+        tmdb_id TEXT PRIMARY KEY, airtimes_json TEXT NOT NULL, fetched_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS events (
         id TEXT PRIMARY KEY, media_key TEXT NOT NULL,
         media_type TEXT NOT NULL, tmdb_id TEXT NOT NULL,
         date TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
         short TEXT NOT NULL, subtitle TEXT NOT NULL,
         poster TEXT NOT NULL, overview TEXT NOT NULL,
-        season INTEGER, episode INTEGER
+        season INTEGER, episode INTEGER, airs_at TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_events_date ON events(date);
     CREATE INDEX IF NOT EXISTS idx_events_media ON events(media_key);
@@ -223,6 +228,11 @@ def init_db():
                 db.execute(f"DROP TABLE IF EXISTS {table}")
             db.execute("DELETE FROM sync_state WHERE key='last_sync'")
         db.executescript(SCHEMA)
+        # Added without a schema version bump: a rebuild would send every known missing release again.
+        if "airs_at" not in {column["name"] for column in db.execute("PRAGMA table_info(events)")}:
+            db.execute("ALTER TABLE events ADD COLUMN airs_at TEXT")
+            for table in ("media_sync", "media_cache"):  # look every media up again, with its external ids
+                db.execute(f"DELETE FROM {table}")
         set_state(db, "schema_version", SCHEMA_VERSION)
 
 
@@ -276,6 +286,13 @@ def tmdb_api_get(path, params=None):
     if not response.ok:
         raise requests.HTTPError(
             f"TMDB a répondu HTTP {response.status_code} pour {path}", response=response)
+    return response.json()
+
+
+def tvmaze_get(path, params=None):
+    time.sleep(TVMAZE_PAUSE)
+    response = HTTP.get(f"{TVMAZE_BASE_URL}/{path.lstrip('/')}", params=params, timeout=30)
+    response.raise_for_status()
     return response.json()
 
 
@@ -357,9 +374,12 @@ def normalize_details(kind, details):
         })
     else:
         next_episode = pick(details, "next_episode_to_air", "nextEpisodeToAir")
+        external = pick(details, "external_ids", "externalIds") or {}
         normalized.update({
             "title": details.get("name") or "Série",
             "status": details.get("status") or "",
+            "tvdb_id": pick(external, "tvdb_id", "tvdbId"),
+            "imdb_id": pick(external, "imdb_id", "imdbId"),
             "last_air_date": iso_date(pick(details, "last_air_date", "lastAirDate")),
             "seasons": [
                 {
@@ -377,8 +397,7 @@ def normalize_details(kind, details):
 def fetch_details(kind, tmdb_id):
     if TMDB_API_KEY:
         params = {"language": LANGUAGE}
-        if kind == "movie":
-            params["append_to_response"] = "release_dates"
+        params["append_to_response"] = "release_dates" if kind == "movie" else "external_ids"
         return normalize_details(kind, tmdb_api_get(f"{kind}/{tmdb_id}", params))
     return normalize_details(kind, api_get(f"{kind}/{tmdb_id}", {"language": LANGUAGE}))
 
@@ -465,6 +484,70 @@ def get_season_episodes(tmdb_id, season_number):
             episodes_json=excluded.episodes_json, fetched_at=excluded.fetched_at
         """, (str(tmdb_id), int(season_number), json.dumps(episodes, ensure_ascii=False), iso_now()))
     return episodes
+
+
+# --------------------------------------------------------------------------- #
+# Air times: TMDB only knows days, TVmaze knows the time of many episodes
+# --------------------------------------------------------------------------- #
+
+def fetch_airtimes(details):
+    """[{season, episode, date, airs_at}] for the recent and upcoming episodes whose time is known."""
+    show = None
+    for name, value in (("thetvdb", details.get("tvdb_id")), ("imdb", details.get("imdb_id"))):
+        if not value:
+            continue
+        try:
+            show = tvmaze_get("lookup/shows", {name: value})
+            break
+        except requests.HTTPError as exc:
+            if not is_not_found(exc):
+                raise
+    if not show:
+        return []
+    start = window_start()
+    found = []
+    for episode in tvmaze_get(f"shows/{show['id']}/episodes"):
+        day, stamp = as_date(episode.get("airdate")), parse_ts(episode.get("airstamp"))
+        # Without an airtime (most streaming services), airstamp is only a placeholder.
+        if not episode.get("airtime") or not stamp or not day or day < start:
+            continue
+        found.append({"season": episode.get("season"), "episode": episode.get("number"),
+                      "date": day.isoformat(), "airs_at": stamp.astimezone(timezone.utc).isoformat()})
+    return found
+
+
+def get_airtimes(tmdb_id, details):
+    """Never raises: without an air time, a release is simply dated by its day."""
+    if not details.get("tvdb_id") and not details.get("imdb_id"):
+        return []
+    with db_connect() as db:
+        row = db.execute("SELECT airtimes_json, fetched_at FROM airtime_cache WHERE tmdb_id=?",
+                         (str(tmdb_id),)).fetchone()
+    if row and cache_is_fresh(row["fetched_at"], MEDIA_CACHE_HOURS):
+        return json.loads(row["airtimes_json"])
+    try:
+        airtimes = fetch_airtimes(details)
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        log.warning("Heures de diffusion TVmaze indisponibles pour la série %s : %s", tmdb_id, exc)
+        return json.loads(row["airtimes_json"]) if row else []
+    with db_connect() as db:
+        db.execute("INSERT OR REPLACE INTO airtime_cache VALUES (?, ?, ?)",
+                   (str(tmdb_id), json.dumps(airtimes), iso_now()))
+    return airtimes
+
+
+def find_airtime(airtimes, season, number, day):
+    """Air time (UTC, ISO) of an episode TMDB dates `day`, or None.
+
+    TVmaze can number seasons differently (by year for long anime), so the dates have to agree;
+    failing the same number, the only episode of that day is the one.
+    """
+    for entry in airtimes:
+        if (entry["season"], entry["episode"]) == (season, number) and abs(
+                (as_date(entry["date"]) - day).days) <= 1:
+            return entry["airs_at"]
+    same_day = [entry["airs_at"] for entry in airtimes if entry["date"] == day.isoformat()]
+    return same_day[0] if len(same_day) == 1 else None
 
 
 # --------------------------------------------------------------------------- #
@@ -652,7 +735,7 @@ def build_events(kind, tmdb_id, selection):
         "media_key": media_key, "media_type": kind, "tmdb_id": str(tmdb_id),
         "kind": kind, "title": details.get("title") or "",
         "poster": image_url(details.get("poster_path")),
-        "season": None, "episode": None,
+        "season": None, "episode": None, "airs_at": None,
     }
     events = []
 
@@ -688,20 +771,26 @@ def build_events(kind, tmdb_id, selection):
                 "overview": episode.get("overview") or details.get("overview") or "",
                 "season": season, "episode": number,
             })
+        recent = (today - timedelta(days=ANNOUNCE_PAST_DAYS)).isoformat()
+        if any(event["date"] >= recent for event in events):
+            airtimes = get_airtimes(tmdb_id, details)
+            for event in events:
+                event["airs_at"] = find_airtime(
+                    airtimes, event["season"], event["episode"], as_date(event["date"]))
 
     idle = not any(as_date(e["date"]) >= today for e in events)
     return events, idle
 
 
 EVENT_COLUMNS = ("id", "media_key", "media_type", "tmdb_id", "date", "kind", "title",
-                 "short", "subtitle", "poster", "overview", "season", "episode")
+                 "short", "subtitle", "poster", "overview", "season", "episode", "airs_at")
 
 
 def load_events():
     with db_connect() as db:
         rows = db.execute("""
             SELECT e.id, e.date, e.kind, e.media_type, e.tmdb_id, e.title, e.short,
-                   e.subtitle, e.poster, e.overview, e.season, e.episode,
+                   e.subtitle, e.poster, e.overview, e.season, e.episode, e.airs_at,
                    a.jellyfin_id IS NOT NULL AS available,
                    COALESCE(a.jellyfin_id, l.jellyfin_id) AS jellyfin_id
             FROM events e
