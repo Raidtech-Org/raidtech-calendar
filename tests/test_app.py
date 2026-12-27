@@ -219,6 +219,28 @@ def test_full_sync_with_availability(monkeypatch, seerr):
     assert [path for path, _ in seerr.calls] == ["request"]
 
 
+def test_movie_in_a_collection_is_available(monkeypatch, seerr):
+    """Jellyfin returns the collection instead of its movies unless told not to."""
+    setup_library(monkeypatch, seerr)
+    seerr.media[("movie", "30")]["releaseDate"] = d(-5)
+    library_jellyfin = rc.jellyfin_get
+
+    def jellyfin(path, params=None):
+        if path != "Items":
+            return library_jellyfin(path, params)
+        if params.get("CollapseBoxSetItems") == "false":
+            item = {"Type": "Movie", "Id": "jf-movie", "ProviderIds": {"Tmdb": "30"}}
+        else:
+            item = {"Type": "BoxSet", "Id": "jf-collection", "ProviderIds": {"Tmdb": "1000"}}
+        return {"TotalRecordCount": 1, "Items": [item]}
+
+    monkeypatch.setattr(rc, "jellyfin_get", jellyfin)
+    rc.perform_sync()
+    event = next(e for e in rc.CACHE["events"] if e["id"] == "movie-30-0")
+    assert event["available"] is True
+    assert event["jellyfin_id"] == "jf-movie"
+
+
 def test_missing_flags(monkeypatch, seerr):
     setup_library(monkeypatch, seerr)
     rc.perform_sync()

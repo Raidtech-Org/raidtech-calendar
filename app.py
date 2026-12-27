@@ -591,8 +591,9 @@ def get_jellyfin_media():
     items, start = [], 0
     try:
         while True:
+            # Without CollapseBoxSetItems=false, Jellyfin returns the collection instead of its movies.
             payload = jellyfin_get("Items", {
-                "Recursive": "true", "IncludeItemTypes": "Series,Movie",
+                "Recursive": "true", "IncludeItemTypes": "Series,Movie", "CollapseBoxSetItems": "false",
                 "Fields": "ProviderIds", "StartIndex": start, "Limit": 200,
             })
             batch = payload.get("Items", [])
